@@ -1,9 +1,10 @@
 import paddle
 import paddle.nn.functional as F
+
 from kappamodules.functional.pos_embed import relative_position_indices
-from kappamodules.init import (init_truncnormal_zero_bias,
-                               init_xavier_uniform_merged_linear,
-                               init_xavier_uniform_zero_bias)
+from kappamodules.init import init_truncnormal_zero_bias
+from kappamodules.init import init_xavier_uniform_merged_linear
+from kappamodules.init import init_xavier_uniform_zero_bias
 
 
 class DotProductAttention(paddle.nn.Layer):
@@ -35,13 +36,9 @@ class DotProductAttention(paddle.nn.Layer):
             self.rel_pos_idx = None
         elif rel_pos_bias == "learnable":
             assert seqlens is not None
-            rel_pos_idx, num_distinct_distances = relative_position_indices(
-                seqlens=seqlens, num_aux_tokens=1
-            )
+            rel_pos_idx, num_distinct_distances = relative_position_indices(seqlens=seqlens, num_aux_tokens=1)
             self.register_buffer("rel_pos_idx", rel_pos_idx)
-            self.rel_pos_bias_table = paddle.nn.Parameter(
-                paddle.empty(num_distinct_distances, num_heads)
-            )
+            self.rel_pos_bias_table = paddle.nn.Parameter(paddle.empty(num_distinct_distances, num_heads))
         else:
             raise NotImplementedError
         self.proj = paddle.nn.Linear(dim, dim, bias_attr=proj_bias)
@@ -80,7 +77,6 @@ class DotProductAttention(paddle.nn.Layer):
             self.qkv(x),
             shape=[0, 0, 3, self.num_heads, self.head_dim],
         )
-        q, k, v = paddle.unstack(qkv, axis=2)
         if self.rel_pos_bias_table is not None:
             assert attn_mask is None
             seqlen = x.shape[1]
@@ -94,23 +90,20 @@ class DotProductAttention(paddle.nn.Layer):
                 shape=[*self.rel_pos_idx.shape, -1],
             )
             attn_mask = paddle.transpose(attn_mask, perm=[2, 0, 1]).unsqueeze(0)
-            attn_mask = attn_mask.cast(q.dtype)
+            attn_mask = attn_mask.cast(qkv.dtype)
 
         orig_dtype = x.dtype
         if x.dtype == paddle.float32:
-            # 使用 bfloat16 是最推荐的，因为它动态范围大，CFD 模拟不容易崩
-            q = q.cast(paddle.bfloat16)
-            k = k.cast(paddle.bfloat16)
-            v = v.cast(paddle.bfloat16)
+            # Cast the packed projection once before splitting Q/K/V. This
+            # preserves the attention dtype and avoids three separate casts.
+            qkv = qkv.cast(paddle.bfloat16)
             if attn_mask is not None:
                 attn_mask = attn_mask.cast(paddle.bfloat16)
-        x = paddle.nn.functional.scaled_dot_product_attention(
-            q, k, v, attn_mask=attn_mask
-        )
+        q, k, v = paddle.unstack(qkv, axis=2)
+        x = paddle.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
         if x.dtype != orig_dtype:
             x = x.cast(orig_dtype)
         x = paddle.flatten(x, start_axis=2, stop_axis=3)
-
 
         # scale = 1.0 / paddle.sqrt(paddle.to_tensor(self.head_dim, dtype=q.dtype))
         # attn = paddle.matmul(q, k.transpose([0, 1, 3, 2])) * scale

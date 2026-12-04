@@ -58,7 +58,6 @@ class PerceiverAttention(paddle.nn.Layer):
             kv,
             shape=[0, 0, 2, self.num_heads, self.head_dim],
         )
-        k, v = paddle.unstack(kv, axis=2)
 
         orig_dtype = q.dtype
         use_bfloat16 = (
@@ -67,8 +66,10 @@ class PerceiverAttention(paddle.nn.Layer):
         if use_bfloat16:
             # Prefer bfloat16 on CUDA for speed while keeping CPU path in float32.
             q = q.cast(paddle.bfloat16)
-            k = k.cast(paddle.bfloat16)
-            v = v.cast(paddle.bfloat16)
+            # Keep the key/value projection packed through the dtype cast.
+            kv = kv.cast(paddle.bfloat16)
+
+        k, v = paddle.unstack(kv, axis=2)
 
         if attn_mask is not None:
             # SDPA takes additive bias; bool True denotes a valid key.

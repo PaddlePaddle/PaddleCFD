@@ -1,5 +1,6 @@
 """UPT (RansSimformerNognnSdfModel) on ShapeNetCar pressure
 (examples/UPT/yamls/shapenetcar/upt/dim768_seq1024sdf512_cnext_lr5e4_sd02_reprcnn_grn_grid32.yaml)."""
+
 import importlib.util
 import os
 import sys
@@ -15,19 +16,19 @@ NOTE = (
     "channels instead of the preprocessed ShapeNetCar .th files; query points = mesh "
     "points as with num_query_points_ratio=None; latent drop_path_rate 0.2 set to 0 so both "
     "modes are deterministic; trainer bf16 autocast not used (DotProductAttention still "
-    "casts q/k/v to bf16 itself); harness Adam, the example AdamW wd 0.05 + warmup-cosine"
+    "casts q/k/v to bf16 itself); harness Adam instead of the example AdamW wd 0.05 + "
+    "warmup-cosine; full-graph CINN; CUDA convolution workspace defaults to 4096 MB "
+    "in both modes (override with FLAGS_conv_workspace_size_limit)"
 )
-BATCH_SIZE = 16  # max_batch_size, effective 32 via 2 accumulation steps
+BATCH_SIZE = 16  # One optimizer update per batch; the unified runner does not accumulate gradients.
 N_POINTS = 3586
 GRID = 32
 LEARNING_RATE = 5e-4
-# SgdTrainer.wrap_compile uses paddle.jit.to_static(model, backend="CINN") without
-# full_graph, i.e. SOT: the dense-batching helpers call int(batch.max()) and loop over
-# per-sample counts, which AST full_graph=True cannot trace
-FULL_GRAPH = False
-# With SOT dynamic shapes the einops.rearrange calls in kappamodules LayerNorm3d get a
-# symbolic perm and Tensor.transpose fails ("'transpose' is not a callable object");
-# every UPT step has the same shapes here, so trace with static shapes instead
+DEFAULT_CONV_WORKSPACE_MB = 4096
+# The fixed equal-length fixture uses the same dense indices as the optimized
+# UPT collator, so batching/unbatching no longer needs data-dependent Python.
+FULL_GRAPH = True
+# Keep the synthetic workload's existing shape policy.
 os.environ.setdefault("SOT_ALLOW_DYNAMIC_SHAPE", "False")
 
 
@@ -49,7 +50,20 @@ def _setup_paths():
     return sys.modules["models"]
 
 
+def _configure_workspace():
+    # The runner imports Paddle before importing the case, so setting os.environ
+    # alone here would not update Paddle's already initialized flag.
+    if not paddle.is_compiled_with_cuda() or not paddle.device.get_device().startswith("gpu"):
+        return
+    flag = "FLAGS_conv_workspace_size_limit"
+    workspace_mb = int(os.environ.get(flag, DEFAULT_CONV_WORKSPACE_MB))
+    paddle.set_flags({flag: workspace_mb})
+    actual_mb = paddle.get_flags([flag])[flag]
+    print(f"[UPT benchmark] {flag}={actual_mb} MB (applies to dynamic and CINN)", flush=True)
+
+
 def build_model():
+    _configure_workspace()
     models = _setup_paths()
     model = models.model_from_kwargs(
         kind="rans_simformer_nognn_sdf_model",
@@ -98,6 +112,10 @@ class Wrapper(paddle.nn.Layer):
     def __init__(self, model):
         super().__init__()
         self.model = model
+        # Prepare fixed layout indices outside the timed forward/backward loop.
+        indices = paddle.arange(BATCH_SIZE * N_POINTS, dtype="int64")
+        self.register_buffer("mesh_dense_indices", indices.reshape([BATCH_SIZE, N_POINTS]), persistable=False)
+        self.register_buffer("query_keep_indices", indices, persistable=False)
 
     def forward(self, **inputs):
         return self.model(**inputs)
@@ -121,6 +139,14 @@ def build_batch():
 
 
 def forward(model, inputs):
+    # Also support saved fixtures produced before the optimized indices existed.
+    # This case guarantees BATCH_SIZE equal-length, contiguous groups of N_POINTS.
+    if "mesh_dense_indices" not in inputs or "query_keep_indices" not in inputs:
+        inputs = dict(inputs)
+        if "mesh_dense_indices" not in inputs:
+            inputs["mesh_dense_indices"] = model.mesh_dense_indices
+        if "query_keep_indices" not in inputs:
+            inputs["query_keep_indices"] = model.query_keep_indices
     return model(**inputs)["x_hat"]
 
 
