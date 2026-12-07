@@ -302,3 +302,25 @@ python eval.py \
 ```
 
 开启 `--save_predictions` 后，会在输出目录下额外生成 `predictions/*.npz`，完整 test 集会占用更多磁盘空间。
+
+
+## 7. CINN 性能测试
+
+在仓库根目录使用已有的统一入口；它会调用 `test/cinn/cases/upt.py`：
+
+```bash
+cd "$PADDLECFD_ROOT"
+# UPT case 在 CUDA 上默认使用 4096 MB cuDNN 工作区，两种模式相同。
+# 显存受限时可在启动前覆盖，例如：
+# export FLAGS_conv_workspace_size_limit=512
+python test/cinn/run_cinn_test.py \
+  --cases upt --devices 0 \
+  --iters 600 --warmup 5 \
+  --output-dir output/UPT/cinn_unified
+```
+
+UPT case 在构建模型前通过 `paddle.set_flags` 配置工作区，并在两种模式的日志中打印实际值；默认 4096 MB，显式设置 `FLAGS_conv_workspace_size_limit` 时使用该值。工作区设置用于 cuDNN 的卷积算法选择，动态图和 CINN 都可能受益；它不改变模型参数、checkpoint 格式或优化器设置。额外工作区会增加显存需求，应按设备容量选择。此默认值只用于 UPT case，原有训练、推理入口及其他 case 保持各自设置；非 CUDA 设备跳过该配置。
+
+当前 UPT case 使用 batch size 16（每个 batch 更新一次，不做梯度累积）、每个样本 3586 个点、32³ SDF 的合成输入；参数和输入为 FP32，注意力内部仍按模型原有逻辑转换为 BF16。该 case 为固定等长点集提供密集索引，并使用 `FULL_GRAPH=True`；已有固定输入文件缺少这些索引时，会在前向入口补充，原始输入和标签保持不变。报告性能时应同时记录输入规模、工作区大小、编译方式，以及排除预热后的稳态耗时。
+
+注意力实现把 QKV/KV 的精度转换移到拆分之前，保留原有注意力精度、mask 处理和参数名称；LayerNorm3d 使用显式转置表示相同的通道布局变换。比较精度时仍需检查前向 loss、反向梯度以及训练日志；合成输入上的性能和 loss 对照不代表 ShapeNetCar 测试集 metric 已通过验收。
